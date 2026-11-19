@@ -1,3 +1,8 @@
+
+# Kiro CLI pre block. Keep at the top of this file.
+[[ -f "${HOME}/.local/share/kiro-cli/shell/zshrc.pre.zsh" ]] && builtin source "${HOME}/.local/share/kiro-cli/shell/zshrc.pre.zsh"
+
+
 # If you come from bash you might have to change your $PATH.
 # export PATH=$HOME/bin:/usr/local/bin:$PATH
 
@@ -242,8 +247,15 @@ export EDITOR=nvim
 export GPG_TTY=$(tty)
 
 # Go
-export GOROOT=/usr/local/go
 export GOPATH=$HOME/go
 export PATH=$PATH:$GOPATH/bin:/usr/local/go/bin
 
 source ~/.zsh_profile
+
+. "/home/fedora/.deno/env"
+
+# Claude Code shells: an unmatched glob passes through literally (as in bash) instead of failing.
+[[ -n $CLAUDECODE ]] && setopt NO_NOMATCH
+
+# Kiro CLI post block. Keep at the bottom of this file.
+[[ -f "${HOME}/.local/share/kiro-cli/shell/zshrc.post.zsh" ]] && builtin source "${HOME}/.local/share/kiro-cli/shell/zshrc.post.zsh"
