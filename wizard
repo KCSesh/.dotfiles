@@ -10,7 +10,7 @@ fi
 
 # System packages
 echo "Installing system packages..."
-sudo dnf install -y zsh stow git make gcc lz4 wget which
+sudo dnf install -y zsh stow git make gcc lz4 wget which tmux jq
 
 # Docker
 if ! command -v docker &>/dev/null; then
@@ -56,6 +56,22 @@ fi
 if [[ ! -d ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting ]]; then
     echo "Installing zsh-syntax-highlighting..."
     git clone https://github.com/zsh-users/zsh-syntax-highlighting.git ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting
+fi
+
+# tmux plugins: TPM installs resurrect/continuum on `prefix + I`
+if [[ ! -d ~/.tmux/plugins/tpm ]]; then
+    echo "Installing TPM..."
+    git clone https://github.com/tmux-plugins/tpm ~/.tmux/plugins/tpm
+fi
+
+# tmux-assistant-resurrect: pinned to a reviewed commit, plus a local restore fix
+TAR_DIR=~/.local/share/tmux-assistant-resurrect
+TAR_SHA=184ff6dec3055b8fc90a1cff9e308617d7273dec
+if [[ ! -d $TAR_DIR ]]; then
+    echo "Installing tmux-assistant-resurrect..."
+    git clone https://github.com/timvw/tmux-assistant-resurrect $TAR_DIR
+    git -C $TAR_DIR checkout $TAR_SHA
+    git -C $TAR_DIR apply $DOTFILES/patches/tmux-assistant-resurrect-restore-control-chars.patch
 fi
 
 # Workspace
