@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Tree-style fzf window grep/switcher matching choose-tree format
+
+if [ -n "$1" ]; then
+  pattern="$1"
+else
+  read -rp 'Search pattern (empty for all): ' pattern
+fi
+
+DELIM=$'\x1f'
+tmpfile=$(mktemp)
+trap 'rm -f "$tmpfile"' EXIT
+
+tmux list-sessions -F '#{session_created} #{session_name}' | sort -n | cut -d' ' -f2- | while read -r session; do
+  session_lines=""
+  win_count=0
+  matched_count=0
+
+  while read -r line; do
+    target="${line%% *}"
+    display="${line#* }"
+    content=$(tmux capture-pane -t "$target" -p 2>/dev/null)
+    
+    if [ -z "$pattern" ] || echo "$content" | grep -q -- "$pattern"; then
+      session_lines+="$target$DELIM$display"$'\n'
+      matched_count=$((matched_count + 1))
+    fi
+    win_count=$((win_count + 1))
+  done < <(tmux list-windows -t "=$session" \
+    -F '#{session_name}:#{window_index} #{window_index}: #{window_name}#{?window_active,*,}: "#{pane_title}" [#{session_name}]')
+
+  [ "$matched_count" -eq 0 ] && continue
+
+  attached=$(tmux display -t "=$session" -p '#{?session_attached,(attached),}')
+  printf '%s%s  - %s: %s windows %s\n' "$session" "$DELIM" "$session" "$win_count" "$attached" >> "$tmpfile"
+
+  idx=0
+  echo -n "$session_lines" | while IFS="$DELIM" read -r target display; do
+    [ -z "$target" ] && continue
+    idx=$((idx + 1))
+    if [ "$idx" -eq "$matched_count" ]; then
+      printf '%s%s   \xe2\x94\x94\xe2\x94\x80> %s\n' "$target" "$DELIM" "$display" >> "$tmpfile"
+    else
+      printf '%s%s   \xe2\x94\x9c\xe2\x94\x80> %s\n' "$target" "$DELIM" "$display" >> "$tmpfile"
+    fi
+  done
+done
+
+[ ! -s "$tmpfile" ] && exit 0
+
+if [ -n "$pattern" ]; then
+  preview_cmd='target=$(echo {} | cut -d"'"$DELIM"'" -f1); [[ "$target" == *:* ]] && tmux capture-pane -t "$target" -p 2>/dev/null | grep --color=always -E "'"$pattern"'|$"'
+else
+  preview_cmd='target=$(echo {} | cut -d"'"$DELIM"'" -f1); [[ "$target" == *:* ]] && tmux capture-pane -t "$target" -p 2>/dev/null'
+fi
+
+selected=$(cat "$tmpfile" \
+  | fzf \
+    --no-sort \
+    --layout=reverse \
+    --with-nth=2.. \
+    --delimiter="$DELIM" \
+    --prompt='Switch to> ' \
+    --header='ENTER switch | ESC cancel' \
+    --bind='ctrl-g:last' \
+    --preview="$preview_cmd" \
+    --preview-window=right:50% \
+  | cut -d"$DELIM" -f1)
+
+[ -z "$selected" ] || [[ "$selected" != *:* ]] && exit 0
+
+tmux switch-client -t "$selected"
