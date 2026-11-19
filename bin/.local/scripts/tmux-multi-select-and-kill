@@ -27,6 +27,7 @@ done
 
 selected=$(cat "$tmpfile" \
   | fzf --multi \
+    --no-sort \
     --layout=reverse \
     --with-nth=2.. \
     --delimiter="$DELIM" \
