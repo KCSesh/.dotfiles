@@ -19,13 +19,37 @@ hydrate() {
     fi
 }
 
+# Search roots come from a local, untracked config file, one per line:
+#   <path> [maxdepth] [mindepth]
+# `~` is expanded, `#` starts a comment, and missing paths are skipped.
+# Without the file, only $HOME is searched (3 levels deep).
+config="${XDG_CONFIG_HOME:-$HOME/.config}/tmux-sessionizer/dirs"
+
+# list_dirs <root> [maxdepth] [mindepth]
+# Hidden directories are listed but not descended into.
+list_dirs() {
+    local root=$1 max=${2:-1} min=${3:-0}
+    [[ -d $root ]] || return 0
+    find "$root" -mindepth "$min" -maxdepth "$max" -type d \
+        \( -name '.*' ! -path "$root" -print -prune -o -print \) 2>/dev/null
+}
+
+candidates() {
+    if [[ ! -f $config ]]; then
+        list_dirs "$HOME" 3
+        return
+    fi
+    local root max min
+    while read -r root max min; do
+        [[ -z $root || $root == \#* ]] && continue
+        list_dirs "${root/#\~/$HOME}" "$max" "$min"
+    done <"$config"
+}
+
 if [[ $# -eq 1 ]]; then
     selected=$1
 else
-    # If someone wants to make this extensible, i'll accept
-    # PR
-    # selected=$(find ~/ ~/personal ~/personal/dev/env/.config -mindepth 1 -maxdepth 1 -type d | fzf)
-    selected=$({ find ~ -maxdepth 3 -type d -not -path '*/\.*'; find ~ -maxdepth 3 -type d -name '.*' 2>/dev/null; find ~/workplace/kssessio/bottlerocket-dev -maxdepth 2 -type d; find ~/workplace/kssessio/bottlerocket-dev/new-bottlerocket-forest/bottlerocket-forest -maxdepth 1 -type d; find ~/workplace/kssessio/bottlerocket-dev/new-bottlerocket-forest/bottlerocket-forest/groves -mindepth 1 -maxdepth 1 -type d 2>/dev/null; } | sort -u | fzf)
+    selected=$(candidates | sort -u | fzf)
 fi
 
 if [[ -z $selected ]]; then

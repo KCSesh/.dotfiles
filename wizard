@@ -64,7 +64,7 @@ if [[ ! -d ~/.tmux/plugins/tpm ]]; then
     git clone https://github.com/tmux-plugins/tpm ~/.tmux/plugins/tpm
 fi
 
-# tmux-assistant-resurrect: pinned to a reviewed commit, plus a local restore fix
+# tmux-assistant-resurrect: pinned to a reviewed commit, plus local restore and bug fixes
 TAR_DIR=~/.local/share/tmux-assistant-resurrect
 TAR_SHA=184ff6dec3055b8fc90a1cff9e308617d7273dec
 if [[ ! -d $TAR_DIR ]]; then
@@ -72,6 +72,7 @@ if [[ ! -d $TAR_DIR ]]; then
     git clone https://github.com/timvw/tmux-assistant-resurrect $TAR_DIR
     git -C $TAR_DIR checkout $TAR_SHA
     git -C $TAR_DIR apply $DOTFILES/patches/tmux-assistant-resurrect-restore-control-chars.patch
+    git -C $TAR_DIR apply $DOTFILES/patches/tmux-assistant-resurrect-bug-fixes.patch
 fi
 
 # Workspace
