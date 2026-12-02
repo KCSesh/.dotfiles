@@ -1,0 +1,588 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index be36c07..69e6483 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -281,9 +281,11 @@ process args as a reliable fallback.
+   `~/.claude/settings.json` through it), and a second candidate prefix such as
+   `$XDG_CONFIG_HOME` would make the stored value depend on which machine ran the
+   install, reintroducing the churn
+-- Use `posix_quote()` from `lib-detect.sh` for values sent to POSIX-ish/fish
+-  panes. When the pane shell is known and csh/tcsh is supported, use
+-  `shell_quote()` so history expansion and embedded quotes remain literal.
++- Use `posix_quote()` from `lib-detect.sh` for values sent to POSIX-ish
++  panes. When the pane shell is known, use `shell_quote()`: csh/tcsh need `!`
++  escaped, fish treats `\\` and `\'` as escapes inside single quotes, and
++  Nushell only unwraps a raw string that is a whole argument (quote all of
++  `--flag=value`, not just the value).
+ - The sidecar JSON (`assistant-sessions.json`) entries include enriched fields:
+   `model` (from state file or `--model` in args), `cli_args` (from `ps` args
+   with binary name and session/resume args stripped), `env` (from state file),
+diff --git a/docs/configuration.md b/docs/configuration.md
+index 0158548..02ed308 100644
+--- a/docs/configuration.md
++++ b/docs/configuration.md
+@@ -317,8 +317,8 @@ Configure it in `tmux.conf` when needed:
+ # Disable all session-less relaunch handling.
+ set -g @assistant-resurrect-relaunch 'off'
+ 
+-# Store the voucher somewhere else.
+-set -g @assistant-resurrect-relaunch-allow-file '/path/to/assistant-relaunch-allow.txt'
++# Store the voucher somewhere else. A leading ~/ or $HOME/ is expanded.
++set -g @assistant-resurrect-relaunch-allow-file '~/.config/assistant-relaunch-allow.txt'
+ ```
+ 
+ ## PATH in restricted environments (NixOS, systemd services)
+diff --git a/hooks/opencode-session-track.js b/hooks/opencode-session-track.js
+index 06ce329..b5ba30c 100644
+--- a/hooks/opencode-session-track.js
++++ b/hooks/opencode-session-track.js
+@@ -47,7 +47,10 @@ export const SessionTracker = async ({ client, directory }) => {
+     // A slashless override ("state") leaves parent === trimmed, and creating that
+     // would make the leaf itself at the ambient mode — the private mkdirSync below
+     // would then just swallow EEXIST and hand back 0755. Same guard as the shell.
+-    if (parent && parent !== trimmed) mkdirSync(parent, { recursive: true });
++    // Best effort: if the parent cannot be made, the leaf mkdir below fails too.
++    try {
++      if (parent && parent !== trimmed) mkdirSync(parent, { recursive: true });
++    } catch {}
+     try {
+       mkdirSync(stateDir, { mode: 0o700 });
+     } catch (err) {
+@@ -56,7 +59,10 @@ export const SessionTracker = async ({ client, directory }) => {
+       // still under 0700, never at the ambient mode, so a missing state file — not
+       // a world-readable one, and not a dead plugin — is the worst outcome.
+       if (err.code !== "EEXIST") {
+-        mkdirSync(stateDir, { recursive: true, mode: 0o700 });
++        // Still unwritable: run without a state file rather than fail to load.
++        try {
++          mkdirSync(stateDir, { recursive: true, mode: 0o700 });
++        } catch {}
+       }
+     }
+   }
+diff --git a/hooks/opencode2/tui.js b/hooks/opencode2/tui.js
+index 987bf5e..c80d89b 100644
+--- a/hooks/opencode2/tui.js
++++ b/hooks/opencode2/tui.js
+@@ -35,12 +35,18 @@ export default {
+     if (!existsSync(stateDir)) {
+       const trimmed = stateDir.replace(/\/+$/, "");
+       const parent = trimmed.replace(/\/[^/]*$/, "");
+-      if (parent && parent !== trimmed) mkdirSync(parent, { recursive: true });
++      // Best effort: if the parent cannot be made, the leaf mkdir below fails too.
++      try {
++        if (parent && parent !== trimmed) mkdirSync(parent, { recursive: true });
++      } catch {}
+       try {
+         mkdirSync(stateDir, { mode: 0o700 });
+       } catch (err) {
+         if (err.code !== "EEXIST") {
+-          mkdirSync(stateDir, { recursive: true, mode: 0o700 });
++          // Still unwritable: run without a state file rather than fail to load.
++          try {
++            mkdirSync(stateDir, { recursive: true, mode: 0o700 });
++          } catch {}
+         }
+       }
+     }
+diff --git a/scripts/lib-detect.sh b/scripts/lib-detect.sh
+index 188f155..5a04307 100755
+--- a/scripts/lib-detect.sh
++++ b/scripts/lib-detect.sh
+@@ -129,7 +129,12 @@ relaunch_canon() {
+ 	[ "$#" -gt 0 ] || return 1
+ 
+ 	first="$1"
+-	[ "${first##*/}" = "$tool" ] || return 1
++	# Same native-installer exception as detect_tool(): argv[0] may be the
++	# resolved ~/.local/share/claude/versions/<version> binary.
++	case "$tool:$first" in
++	claude:*/claude/versions/[0-9]*) ;;
++	*) [ "${first##*/}" = "$tool" ] || return 1 ;;
++	esac
+ 	shift
+ 
+ 	# Node-based launchers can expose the script path as a second copy of the
+@@ -323,10 +328,16 @@ relaunch_shape_ok() {
+ 
+ # Resolve the user-owned voucher file. An unset tmux option follows the
+ # tmux-resurrect save directory; tests and unusual installations can keep using
+-# TMUX_RESURRECT_DIR through resurrect_data_dir().
++# TMUX_RESURRECT_DIR through resurrect_data_dir(). tmux does not expand a
++# leading `~` or `$HOME` in an option value, so do it here.
+ relaunch_voucher_file() {
+ 	local configured
+ 	configured=$(tmux show-option -gqv @assistant-resurrect-relaunch-allow-file 2>/dev/null || true)
++	case "$configured" in
++	"~" | '$HOME') configured="$HOME" ;;
++	"~/"*) configured="$HOME/${configured#"~/"}" ;;
++	'$HOME/'*) configured="$HOME/${configured#'$HOME/'}" ;;
++	esac
+ 	if [ -n "$configured" ]; then
+ 		printf '%s\n' "$configured"
+ 	else
+@@ -535,7 +546,8 @@ resolve_tmux_pane_id() {
+ # the single-quoted string, adds an escaped single quote in double quotes,
+ # and re-opens the single-quoted string.
+ #
+-# Safe for bash, zsh, sh, dash, and fish (fish accepts single-quoted strings).
++# Safe for bash, zsh, sh and dash. Not for fish, where `\\` and `\'` are escapes
++# inside single quotes; shell_quote() routes fish to fish_quote().
+ posix_quote() {
+ 	local val="$1"
+ 	# Replace each ' with '"'"'
+@@ -543,6 +555,24 @@ posix_quote() {
+ 	printf "'%s'" "$val"
+ }
+ 
++# Quote a literal fish string. Inside fish single quotes `\\` and `\'` are the
++# only escapes, so double every backslash and escape every quote; posix_quote()
++# would collapse `a\\b` to `a\b` and leave a trailing `\` unterminated.
++#
++# Built character by character: a backslash in a ${var//pat/rep} replacement is
++# itself an escape in bash 5.2 and a quoted replacement is kept literally by 3.2.
++fish_quote() {
++	local val="$1" out="" ch i
++	for ((i = 0; i < ${#val}; i++)); do
++		ch="${val:i:1}"
++		case "$ch" in
++		\\ | \') out="$out\\$ch" ;;
++		*) out="$out$ch" ;;
++		esac
++	done
++	printf "'%s'" "$out"
++}
++
+ # Quote a literal Nushell string using a raw-string delimiter that does not
+ # occur in the value. Unlike POSIX shells, Nushell does not concatenate the
+ # `'"'"'` sequence emitted by posix_quote() into one argument.
+@@ -559,7 +589,8 @@ nu_quote() {
+ # Quote one value for the shell running in a restored pane. csh/tcsh perform
+ # history expansion inside single quotes and use different embedded-quote
+ # rules, so escape `!` and use their `'\''` sequence for a literal quote.
+-# Nushell uses a raw string; other supported shells accept posix_quote().
++# Nushell uses a raw string, fish its own escapes; other supported shells
++# accept posix_quote().
+ shell_quote() {
+ 	local shell_name="$1" val="$2"
+ 	case "$shell_name" in
+@@ -570,6 +601,7 @@ shell_quote() {
+ 		printf "'%s'" "$val"
+ 		;;
+ 	nu) nu_quote "$val" ;;
++	fish) fish_quote "$val" ;;
+ 	*) posix_quote "$val" ;;
+ 	esac
+ }
+diff --git a/scripts/py/opencode_db.py b/scripts/py/opencode_db.py
+index 57221d5..076e9a1 100644
+--- a/scripts/py/opencode_db.py
++++ b/scripts/py/opencode_db.py
+@@ -15,9 +15,12 @@ import sys
+ from pathlib import Path
+ 
+ NEED_VERSION = 3
+-V1_QUERY = "SELECT id FROM session WHERE directory = ? ORDER BY time_updated DESC LIMIT 1"
+ # Child (subagent) and archived sessions are not resumable top-level
+-# conversations.
++# conversations. V1's columns are checked before filtering on them, so an older
++# schema without one still gets an answer.
++V1_BASE_QUERY = "SELECT id FROM session WHERE directory = ?"
++V1_FILTERS = (("parent_id", " AND parent_id IS NULL"), ("time_archived", " AND time_archived IS NULL"))
++V1_ORDER = " ORDER BY time_updated DESC LIMIT 1"
+ V2_QUERY = (
+     "SELECT id FROM session_v2 WHERE directory = ? AND parent_id IS NULL"
+     " AND time_archived IS NULL ORDER BY time_updated DESC LIMIT 1"
+@@ -36,15 +39,20 @@ try:
+         name for (name,) in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+     }
+     query = None
++    v1_query = V1_BASE_QUERY
++    if "session" in tables:
++        v1_columns = {row[1] for row in cur.execute("PRAGMA table_info(session)")}
++        v1_query += "".join(clause for column, clause in V1_FILTERS if column in v1_columns)
++    v1_query += V1_ORDER
+     if "session_v2" in tables and "session" in tables:
+         if not pane_version:
+             exit_code = NEED_VERSION
+         else:
+-            query = V1_QUERY if pane_version == "1" else V2_QUERY
++            query = v1_query if pane_version == "1" else V2_QUERY
+     elif "session_v2" in tables:
+         query = V2_QUERY
+     elif "session" in tables:
+-        query = V1_QUERY
++        query = v1_query
+     if query is not None:
+         cur.execute(query, (sys.argv[2],))
+         row = cur.fetchone()
+diff --git a/scripts/restore-assistant-sessions.sh b/scripts/restore-assistant-sessions.sh
+index 712ccb6..5927405 100755
+--- a/scripts/restore-assistant-sessions.sh
++++ b/scripts/restore-assistant-sessions.sh
+@@ -186,7 +186,11 @@ log "restoring $count assistant pane(s)..."
+ 
+ # Use a temp file to avoid subshell variable scoping issues with pipes
+ tmpfile=$(mktemp)
+-trap 'rm -f "$tmpfile"' EXIT INT TERM
++trap 'rm -f "$tmpfile"' EXIT
++# Exit on INT/TERM: a handler that only cleaned up would return into the loop,
++# which keeps reading the unlinked file and typing into the remaining panes.
++trap 'exit 130' INT
++trap 'exit 143' TERM
+ printf '%s\n' "$entries" | jq -c '.[]' >"$tmpfile"
+ 
+ restored=0
+@@ -472,10 +476,17 @@ while read -r entry; do
+ 		;;
+ 	copilot)
+ 		copilot_cmd="command copilot"
++		# Nushell unwraps a raw string only when it is the whole argument, so
++		# `--resume=r#'id'#` would reach Copilot verbatim; quote the full token.
++		if [ "$pane_cmd" = "nu" ]; then
++			copilot_resume=$(shell_quote nu "--resume=$session_id")
++		else
++			copilot_resume="--resume=${safe_sid}"
++		fi
+ 		if [ -n "$safe_cli_args" ]; then
+-			resume_cmd="${copilot_cmd}${safe_cli_args} --resume=${safe_sid}"
++			resume_cmd="${copilot_cmd}${safe_cli_args} ${copilot_resume}"
+ 		else
+-			resume_cmd="${copilot_cmd} --resume=${safe_sid}"
++			resume_cmd="${copilot_cmd} ${copilot_resume}"
+ 		fi
+ 		;;
+ 	opencode)
+diff --git a/scripts/save-assistant-sessions.sh b/scripts/save-assistant-sessions.sh
+index 0d5aa9d..7532807 100755
+--- a/scripts/save-assistant-sessions.sh
++++ b/scripts/save-assistant-sessions.sh
+@@ -311,7 +311,7 @@ get_claude_session() {
+ 	# as the session ID `--model`. Two calls rather than one so --resume keeps
+ 	# precedence when both flags are present, as it did before.
+ 	local sid
+-	sid=$(_arg_value "$args" --resume)
++	sid=$(_arg_value "$args" --resume -r)
+ 	[ -n "$sid" ] || sid=$(_arg_value "$args" --session-id)
+ 	if [ -n "$sid" ]; then
+ 		echo "$sid"
+@@ -443,6 +443,16 @@ copilot_session_state_dir() {
+ 		root=$(_copilot_home_from_process "$pid")
+ 	fi
+ 	[ -n "$root" ] || root="${COPILOT_HOME:-$HOME/.copilot}"
++	# A relative --config-dir or COPILOT_HOME is relative to Copilot's cwd, not
++	# the save hook's. Only Linux/WSL can say what that cwd is.
++	case "$root" in
++	/*) ;;
++	*)
++		local proc_cwd=""
++		[ -n "$pid" ] && proc_cwd=$(readlink "${ASSISTANT_PROC_ROOT:-/proc}/$pid/cwd" 2>/dev/null || true)
++		[ -n "$proc_cwd" ] && root=$(resolve_path_against "$proc_cwd" "$root")
++		;;
++	esac
+ 	echo "$root/session-state"
+ }
+ 
+@@ -516,8 +526,10 @@ _file_mtime_epoch() {
+ # Portable high-resolution recency key: GNU stat first, then BSD stat.
+ # mtime orders normal session switches; ctime breaks ties when two lock mtimes
+ # land in the same second or are made equal by a filesystem/tooling quirk.
++# GNU %y/%z are local time compared as strings, so pin UTC: across a DST
++# fall-back, `02:10 +0100` is newer than `02:30 +0200` but sorts first.
+ _file_recency_key() {
+-	LC_ALL=C stat -c '%y|%z' "$1" 2>/dev/null ||
++	TZ=UTC0 LC_ALL=C stat -c '%y|%z' "$1" 2>/dev/null ||
+ 		LC_ALL=C stat -f '%Fm|%Fc' "$1" 2>/dev/null
+ }
+ 
+@@ -1455,12 +1467,15 @@ reserve_claude_candidate_sessions() {
+ 		reserve_claude_session_id "$sid"
+ 	done
+ 
+-	while IFS=$'\t' read -r _target tool pid args _cwd _tty _sess _win _idx; do
++	# Read through US, not TAB: TAB is IFS whitespace, so an empty field (a pane
++	# with no cwd) would collapse and shift every later column. US already
++	# delimits candidate lists, so it cannot occur in a field.
++	while IFS=$'\037' read -r _target tool pid args _cwd _tty _sess _win _idx; do
+ 		[ "$tool" = "claude" ] || continue
+-		sid=$(_arg_value "$args" --resume)
++		sid=$(_arg_value "$args" --resume -r)
+ 		[ -n "$sid" ] || sid=$(_arg_value "$args" --session-id)
+ 		reserve_claude_session_id "$sid"
+-	done < <(printf '%s\n' "$matches")
++	done < <(printf '%s\n' "$matches" | tr '\t' '\037')
+ }
+ 
+ register_pi_session_id() {
+@@ -1854,6 +1869,31 @@ _copilot_is_restriction_flag() {
+ 	return 1
+ }
+ 
++# True when a restriction option sits at or after Copilot's initial-prompt flag,
++# i.e. in the tail that extract_cli_args truncates away. On flattened argv a
++# prompt word that merely looks like a restriction also counts: treating it as
++# lost is the safe direction.
++_copilot_prompt_tail_has_restriction() {
++	local reglob=""
++	case "$-" in
++	*f*) ;;
++	*) reglob=1 ;;
++	esac
++	set -f
++	# shellcheck disable=SC2206  # deliberate word-split of a flattened argv
++	local -a words=($1)
++	[ -n "$reglob" ] && set +f
++
++	local w in_tail=0
++	for w in ${words[@]+"${words[@]}"}; do
++		case "$w" in
++		--prompt | --prompt=* | -p | -p=* | --interactive | --interactive=* | -i | -i=*) in_tail=1 ;;
++		esac
++		[ "$in_tail" -eq 1 ] && _copilot_is_restriction_flag "${w%%=*}" && return 0
++	done
++	return 1
++}
++
+ # Claude options whose loss can broaden the restored session. A deny list and
+ # --tools are direct restrictions; --setting-sources can suppress project-local
+ # configuration, while an explicit --settings document can itself carry policy.
+@@ -1902,6 +1942,19 @@ _copilot_args_from_exact_argv() {
+ 						unset "out[$((${#out[@]} - 1))]"
+ 						out=(${out[@]+"${out[@]}"})
+ 						;;
++					*)
++						# A later value of a multi-value option: the earlier
++						# values stay, but the owning option has still lost one.
++						local k
++						for ((k = ${#out[@]} - 1; k >= 0; k--)); do
++							case "${out[$k]}" in
++							-*)
++								_copilot_is_restriction_flag "${out[$k]%%=*}" && dropped_permission=1
++								break
++								;;
++							esac
++						done
++						;;
+ 					esac
+ 				fi
+ 				;;
+@@ -2547,6 +2600,9 @@ extract_cli_args() {
+ 			args="$exact_args"
+ 			[ "$exact_rc" -eq 9 ] && _COPILOT_DROPPED_PERMISSION=1
+ 		fi
++		# The truncation below also discards any option written after the
++		# prompt; a restriction among them must not leave earlier grants alive.
++		_copilot_prompt_tail_has_restriction "$args" && _COPILOT_DROPPED_PERMISSION=1
+ 		args=$(echo "$args" | sed -E \
+ 			-e 's/(^| )--prompt([= ].*)?$//' \
+ 			-e 's/(^| )-p([= ].*)?$//' \
+@@ -2990,7 +3046,11 @@ main() {
+ 	# decide whether the watchdog has already fired (and so must not be cancelled).
+ 	# Deleting that file first would make the fired-check always fail, cancelling a
+ 	# mid-escalation watchdog and defeating the whole grandchild-leak guarantee.
+-	trap 'stop_save_watchdog; rm -f "$PS_FILE" "$PANE_FILE" "$PARTS_FILE" "$RELAUNCH_PARTS_FILE" "$STATE_CACHE_FILE" "${WATCHDOG_SELF_FILE:-}" "${WATCHDOG_FIRED_FILE:-}" "${RELAUNCH_LEDGER_TMP:-}" "${SESSIONS_TMP:-}" "${OUTPUT_TMP:-}"' EXIT INT TERM
++	trap 'stop_save_watchdog; rm -f "$PS_FILE" "$PANE_FILE" "$PARTS_FILE" "$RELAUNCH_PARTS_FILE" "$STATE_CACHE_FILE" "${WATCHDOG_SELF_FILE:-}" "${WATCHDOG_FIRED_FILE:-}" "${RELAUNCH_LEDGER_TMP:-}" "${SESSIONS_TMP:-}" "${OUTPUT_TMP:-}"' EXIT
++	# A bare INT/TERM handler would return into the loop and keep going; exit so
++	# the EXIT trap does the cleanup.
++	trap 'exit 130' INT
++	trap 'exit 143' TERM
+ 
+ 	# Arm the watchdog (unless disabled with a 0/invalid timeout).
+ 	if [ "$SAVE_TIMEOUT" -gt 0 ]; then
+@@ -3147,7 +3207,9 @@ main() {
+ 	if [ -n "$MATCHES" ]; then
+ 		local current_target="" current_cwd="" current_tty="" pane_candidates=""
+ 		local current_sess="" current_win="" current_idx=""
+-		while IFS=$'\t' read -r target tool cpid cargs cwd tty sess win idx; do
++		# US rather than TAB so an empty field does not shift the columns; see
++		# reserve_claude_candidate_sessions.
++		while IFS="$US" read -r target tool cpid cargs cwd tty sess win idx; do
+ 			[ -z "$target" ] && continue
+ 
+ 			# If pane changed, process the previous pane's candidate list.
+@@ -3165,7 +3227,7 @@ main() {
+ 			# Candidate tuples are US-delimited; a literal \x1f inside process args
+ 			# would break parsing, but this is practically unlikely for CLI argv.
+ 			pane_candidates="${pane_candidates}${tool}${US}${cpid}${US}${cargs}"$'\n'
+-		done < <(printf '%s\n' "$MATCHES")
++		done < <(printf '%s\n' "$MATCHES" | tr '\t' "$US")
+ 
+ 		# Process final pane candidate list.
+ 		if [ -n "$current_target" ] && [ -n "$pane_candidates" ]; then
+diff --git a/test/claude-replay-contract.py b/test/claude-replay-contract.py
+index e03bb44..b063876 100755
+--- a/test/claude-replay-contract.py
++++ b/test/claude-replay-contract.py
+@@ -219,7 +219,7 @@ display-message)
+   '#{pane_current_command}') echo bash ;;
+   '#{pane_pid}') echo 99999999 ;;
+   esac ;;
+-send-keys) [ "$4" = clear ] || printf '%s\\n' "$4" >"$REPLAY_TEST_COMMAND" ;;
++send-keys) if [ "$2" = -l ]; then printf '%s\\n' "$5" >"$REPLAY_TEST_COMMAND"; fi ;;
+ clear-history) : ;;
+ *) exit 1 ;;
+ esac
+diff --git a/test/copilot-unit-tests.sh b/test/copilot-unit-tests.sh
+index f038d1d..d99fcdc 100755
+--- a/test/copilot-unit-tests.sh
++++ b/test/copilot-unit-tests.sh
+@@ -430,6 +430,10 @@ assert_eq "dash-prefixed value fragments are not replayed as options" "" \
+ assert_eq "granting variadic keeps its values and the blanket allow" \
+ 	"--allow-tool shell write --allow-all" \
+ 	"$(extract_cli_args copilot "copilot --allow-tool shell write --allow-all")"
++assert_eq "denial after the initial prompt drops every replay flag (flattened)" "" \
++	"$(extract_cli_args copilot "copilot --allow-all-tools -p fix the bug --deny-tool shell")"
++assert_eq "a grant after the initial prompt only truncates" "--deny-tool shell" \
++	"$(extract_cli_args copilot "copilot --deny-tool shell -i hello --allow-all-tools")"
+ assert_eq "a denial we can reproduce is preserved" \
+ 	"--deny-tool shell --allow-all" \
+ 	"$(extract_cli_args copilot "copilot --deny-tool shell --allow-all")"
+@@ -452,6 +456,10 @@ if [ -r "/proc/$$/cmdline" ]; then
+ 	LIST_PID=$!
+ 	bash "$SANDBOX/launcher/copilot" "--deny-tool=shell(git push)" --allow-all >/dev/null 2>&1 &
+ 	EQUALS_PID=$!
++	bash "$SANDBOX/launcher/copilot" --allow-all-tools --deny-tool a "shell(git push)" >/dev/null 2>&1 &
++	LATER_VALUE_PID=$!
++	bash "$SANDBOX/launcher/copilot" --allow-all-tools -i hello --deny-tool shell >/dev/null 2>&1 &
++	PROMPT_TAIL_PID=$!
+ 	sleep 1
+ 	# ps flattens both to the same string; only cmdline tells them apart.
+ 	assert_eq "quoted denial is recognised as one value and dropped" "" \
+@@ -461,7 +469,14 @@ if [ -r "/proc/$$/cmdline" ]; then
+ 		"$(extract_cli_args copilot "copilot --deny-tool a b --allow-all" "$LIST_PID")"
+ 	assert_eq "equals-form exact denial drop is reported as a permission loss" "" \
+ 		"$(extract_cli_args copilot "copilot --deny-tool=shell(git push) --allow-all" "$EQUALS_PID")"
+-	kill "$QUOTED_PID" "$LIST_PID" "$EQUALS_PID" 2>/dev/null
++	# A later value of the same denial is just as lost as the first one.
++	assert_eq "unrepresentable later denial value drops every replay flag" "" \
++		"$(extract_cli_args copilot "copilot --allow-all-tools --deny-tool a shell(git push)" "$LATER_VALUE_PID")"
++	# The prompt truncation discards options written after the prompt, so a
++	# denial there must not leave the earlier grant alive.
++	assert_eq "denial after the initial prompt drops every replay flag" "" \
++		"$(extract_cli_args copilot "copilot --allow-all-tools -i hello --deny-tool shell" "$PROMPT_TAIL_PID")"
++	kill "$QUOTED_PID" "$LIST_PID" "$EQUALS_PID" "$LATER_VALUE_PID" "$PROMPT_TAIL_PID" 2>/dev/null
+ else
+ 	printf '  [skip] exact argv from /proc (not available on this platform)\n'
+ fi
+diff --git a/test/plugin-hardening-unit-tests.sh b/test/plugin-hardening-unit-tests.sh
+index a8601e8..f1848a2 100755
+--- a/test/plugin-hardening-unit-tests.sh
++++ b/test/plugin-hardening-unit-tests.sh
+@@ -473,6 +473,19 @@ if [ -L "$SYMLINK_HOME/.config/opencode/plugins/session-tracker.js" ] && \
+ else
+     fail "OpenCode installer does not follow a destination directory symlink"
+ fi
++assert_eq "OpenCode installer preserves a user's own plugin symlink" "$SYMLINK_TARGET" \
++    "$(readlink "$SYMLINK_HOME/.config/opencode/plugins/session-tracker.js")"
++
++# A link to our tracker from a stale checkout path is ours to refresh.
++STALE_LINK_HOME="$TEST_ROOT/stale-link-home"
++mkdir -p "$STALE_LINK_HOME/.config/opencode/plugins"
++ln -s "$TEST_ROOT/old-checkout/hooks/opencode-session-track.js" \
++    "$STALE_LINK_HOME/.config/opencode/plugins/session-tracker.js"
++HOME="$STALE_LINK_HOME" PATH="$FAKE_BIN:$PATH" \
++    "$UNDER_TEST" "$ROOT_DIR/tmux-assistant-resurrect.tmux"
++assert_eq "OpenCode installer refreshes its own stale link" \
++    "$ROOT_DIR/hooks/opencode-session-track.js" \
++    "$(readlink "$STALE_LINK_HOME/.config/opencode/plugins/session-tracker.js")"
+ 
+ # OpenCode's opt-out must undo our existing link, not only prevent a new one.
+ # Otherwise V2 continues loading the incompatible plugin after an upgrade.
+diff --git a/test/relaunch-unit-tests.sh b/test/relaunch-unit-tests.sh
+index 53b3891..5e0fc3d 100755
+--- a/test/relaunch-unit-tests.sh
++++ b/test/relaunch-unit-tests.sh
+@@ -58,6 +58,23 @@ assert_eq "option value ending in the tool name is preserved" \
+ 	"claude --config=/home/user/claude agents" \
+ 	"$(relaunch_canon claude 'claude --config=/home/user/claude agents')"
+ assert_false "argv[0] must equal the detected tool" relaunch_canon claude 'env claude agents'
++assert_eq "native-installer Claude version path canonicalizes to claude" "claude agents" \
++	"$(relaunch_canon claude '/home/user/.local/share/claude/versions/2.1.44 agents')"
++assert_false "the version-path exception is Claude-only" \
++	relaunch_canon copilot '/home/user/.local/share/claude/versions/2.1.44 agents'
++
++echo "== voucher file option =="
++# tmux stores the option verbatim; a leading ~ or $HOME must still resolve.
++voucher_for() {
++	(
++		option_value="$1"
++		tmux() { printf '%s\n' "$option_value"; }
++		HOME=/home/user relaunch_voucher_file
++	)
++}
++assert_eq "leading ~/ expands to HOME" "/home/user/allow.txt" "$(voucher_for '~/allow.txt')"
++assert_eq "leading \$HOME/ expands" "/home/user/allow.txt" "$(voucher_for '$HOME/allow.txt')"
++assert_eq "absolute path is kept" "/etc/allow.txt" "$(voucher_for '/etc/allow.txt')"
+ 
+ echo "== advisory shape filter =="
+ assert_true "unknown lowercase mode remains a candidate" relaunch_shape_ok 'claude ultrareview'
+diff --git a/test/restore-unit-tests.sh b/test/restore-unit-tests.sh
+index a599808..5c2faf5 100755
+--- a/test/restore-unit-tests.sh
++++ b/test/restore-unit-tests.sh
+@@ -210,8 +210,16 @@ clear-history)
+ 	printf 'clear-history|%s\n' "$pane" >>"$MOCK_TMUX_LOG"
+ 	;;
+ send-keys)
++	# The resume command is typed with -l and confirmed by a separate,
++	# key-only Enter call; only the text calls are logged and executed.
++	literal=0
++	if [ "${2:-}" = "-l" ]; then
++		literal=1
++		shift
++	fi
+ 	pane="${3:-}"
+ 	command_text="${4:-}"
++	if [ "$literal" -eq 0 ] && [ "$command_text" = "Enter" ]; then exit 0; fi
+ 	printf 'send-keys|%s|%s\n' "$pane" "$command_text" >>"$MOCK_TMUX_LOG"
+ 	if [ "$command_text" != "clear" ] && [ -n "${MOCK_EXEC_SHELL:-}" ]; then
+ 		case "${MOCK_EXEC_SHELL##*/}" in
+@@ -825,6 +833,23 @@ expected_nu_cmd="send-keys|%9|cd r#'$nu_cwd'#; with-env { SAFE: r#'nu-value's'#
+ assert_contains "Nushell restore command preserves exact ordering and values" "$nu_tmux_log" "$expected_nu_cmd"
+ assert_not_contains "Nushell cwd does not use unsupported &&" "$nu_tmux_log" " && "
+ 
++MSYS2_ARG_CONV_EXCL='*' jq -n --arg cwd "$nu_cwd" '{sessions:[{
++  pane:"nu-test:0.0", session_name:"nu-test", window_index:"0", pane_index:"0",
++  tool:"copilot", session_id:"sid-nu-copilot", cwd:$cwd, env:{}
++}]}' >"$RESURRECT_DIR/assistant-sessions.json"
++run_restore
++# Nushell only unwraps a raw string that is a whole argument.
++assert_contains "Nushell Copilot resume quotes the whole --resume= token" "$(cat "$TMUX_LOG")" \
++	"^copilot r#'--resume=sid-nu-copilot'#"
++
++echo "== fish quoting =="
++# Inside fish single quotes `\\` and `\'` are escapes.
++# shellcheck source=../scripts/lib-detect.sh
++fish_quoted() { (source "$REPO_DIR/scripts/lib-detect.sh" && shell_quote fish "$1"); }
++assert_eq "fish quoting doubles backslashes" \''a\\\\b'\' "$(fish_quoted 'a\\b')"
++assert_eq "fish quoting keeps a trailing backslash inside the quote" \''dir\\'\' "$(fish_quoted 'dir\')"
++assert_eq "fish quoting escapes embedded quotes" \''it\'\''s'\' "$(fish_quoted "it's")"
++
+ echo "== Cursor Agent CLI command reconstruction =="
+ export MOCK_PANES='%14|0|0|cursor-test'
+ export MOCK_SHELLS='%14|bash'
+diff --git a/tmux-assistant-resurrect.tmux b/tmux-assistant-resurrect.tmux
+index 2c2be1f..46e3cce 100755
+--- a/tmux-assistant-resurrect.tmux
++++ b/tmux-assistant-resurrect.tmux
+@@ -488,14 +488,15 @@ install_opencode_plugin() {
+         return
+     fi
+ 
+-    # A regular file may be a user-owned plugin with the same generic name.
+-    # Never silently destroy it. Symlinks are ours to refresh; -n prevents ln
+-    # from following a stale symlink that happens to point at a directory.
+-    if [ -e "$plugin_file" ] && [ ! -L "$plugin_file" ]; then
++    # Refresh our own link from a stale checkout path. Anything else at this
++    # generic name, including a symlink to somewhere else, may be a user-owned
++    # plugin; never silently destroy it.
++    remove_opencode_plugin_link "$plugin_file"
++    if [ -e "$plugin_file" ] || [ -L "$plugin_file" ]; then
+         echo "tmux-assistant-resurrect: refusing to replace existing $plugin_file" >&2
+         return
+     fi
+-    ln -sfn "$source_file" "$plugin_file"
++    ln -s "$source_file" "$plugin_file"
+ }
+ 
+ # --- Run assistant hook installation ---
